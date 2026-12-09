@@ -1,0 +1,188 @@
+name: Wire Factory Dependencies
+
+on:
+  workflow_dispatch:
+    inputs:
+      parent_number:
+        description: "Parent feature issue number whose sub-issues need native blocked_by wiring"
+        required: true
+        type: string
+
+concurrency:
+  group: wire-dependencies-${{ inputs.parent_number }}
+  cancel-in-progress: false
+
+permissions:
+  issues: write
+
+jobs:
+  wire-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wire native blocked_by edges, verify read-back, and label ready/blocked
+        uses: actions/github-script@v7
+        env:
+          PARENT_NUMBER: ${{ inputs.parent_number }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const parentNumber = Number(process.env.PARENT_NUMBER);
+            if (!Number.isInteger(parentNumber) || parentNumber <= 0) {
+              core.setFailed(`Invalid parent_number: ${process.env.PARENT_NUMBER}`);
+              return;
+            }
+
+            // 1. Fetch all sub-issues attached to the parent.
+            const subIssues = await github.paginate(
+              "GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues",
+              { owner, repo, issue_number: parentNumber, per_page: 100 }
+            );
+
+            if (subIssues.length === 0) {
+              core.setFailed(`Parent #${parentNumber} has no linked sub-issues to wire.`);
+              return;
+            }
+
+            // Build lookup maps by task ID (<!-- factory-task-id: T1 -->) and by issue number.
+            const byTaskId = new Map();
+            const byNumber = new Map();
+            for (const issue of subIssues) {
+              byNumber.set(issue.number, issue);
+              const taskMatch = (issue.body || "").match(/<!--\s*factory-task-id:\s*([A-Za-z0-9_-]+)\s*-->/i);
+              if (taskMatch) {
+                byTaskId.set(taskMatch[1].toUpperCase(), issue);
+              }
+            }
+
+            // Helper to parse declared dependencies from <!-- factory-depends-on: T1, #42 -->
+            function parseDeclaredDeps(body) {
+              const match = (body || "").match(/<!--\s*factory-depends-on:\s*([^>]*?)\s*-->/i);
+              if (!match) return [];
+              const raw = match[1].trim();
+              if (!raw || /^none$/i.test(raw)) return [];
+              return raw
+                .split(/[,\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+            }
+
+            const issueCache = new Map(byNumber);
+            async function resolveBlocker(token) {
+              if (token.startsWith("#")) {
+                const num = Number(token.slice(1));
+                if (!Number.isInteger(num) || num <= 0) {
+                  throw new Error(`Invalid issue reference "${token}"`);
+                }
+                if (issueCache.has(num)) return issueCache.get(num);
+                const { data } = await github.rest.issues.get({ owner, repo, issue_number: num });
+                issueCache.set(num, data);
+                return data;
+              }
+              const byId = byTaskId.get(token.toUpperCase());
+              if (!byId) {
+                throw new Error(`Unresolved task dependency "${token}" under parent #${parentNumber}`);
+              }
+              return byId;
+            }
+
+            const summaryRows = [];
+
+            // 2. Wire native blocked_by edges and verify via read-back before labeling.
+            for (const child of subIssues) {
+              if (child.state !== "open") {
+                continue;
+              }
+
+              const depTokens = parseDeclaredDeps(child.body);
+              const expectedBlockerNumbers = [];
+
+              for (const token of depTokens) {
+                const blocker = await resolveBlocker(token);
+                if (blocker.number === child.number) {
+                  throw new Error(`Self-dependency detected on #${child.number}`);
+                }
+                expectedBlockerNumbers.push(blocker.number);
+
+                try {
+                  await github.request(
+                    "POST /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by",
+                    {
+                      owner,
+                      repo,
+                      issue_number: child.number,
+                      issue_id: blocker.id,
+                    }
+                  );
+                } catch (err) {
+                  // Ignore duplicate-edge 422 if the dependency already exists; read-back verifies it.
+                  if (err.status !== 422) {
+                    throw err;
+                  }
+                }
+              }
+
+              // 3. Read back actual blocked_by list and verify every expected edge exists.
+              const actualBlockers = await github.paginate(
+                "GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by",
+                { owner, repo, issue_number: child.number, per_page: 100 }
+              );
+              const actualNumbers = new Set(actualBlockers.map((b) => b.number));
+
+              for (const expectedNum of expectedBlockerNumbers) {
+                if (!actualNumbers.has(expectedNum)) {
+                  throw new Error(
+                    `Read-back verification failed: #${child.number} is missing blocked_by #${expectedNum}`
+                  );
+                }
+              }
+
+              // 4. Label factory:ready vs factory:blocked strictly from verified open blockers.
+              const openBlockers = actualBlockers.filter((b) => b.state === "open");
+              const desiredLabel = openBlockers.length === 0 ? "factory:ready" : "factory:blocked";
+              const staleLabel = openBlockers.length === 0 ? "factory:blocked" : "factory:ready";
+
+              const existingLabels = new Set((child.labels || []).map((l) => l.name));
+              if (!existingLabels.has(desiredLabel)) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: child.number,
+                  labels: [desiredLabel],
+                });
+              }
+              if (existingLabels.has(staleLabel)) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: child.number,
+                    name: staleLabel,
+                  });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+
+              const blockerList =
+                openBlockers.length === 0
+                  ? "None"
+                  : openBlockers.map((b) => `#${b.number}`).join(", ");
+              summaryRows.push(`| #${child.number} | \`${desiredLabel}\` | ${blockerList} |`);
+            }
+
+            // 5. Post verified dependency graph summary on the parent issue.
+            const body = [
+              "### Verified Dependency Graph",
+              "",
+              "| Sub-issue | Initial Stage | Open Blockers |",
+              "| :--- | :--- | :--- |",
+              ...summaryRows,
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: parentNumber,
+              body,
+            });
